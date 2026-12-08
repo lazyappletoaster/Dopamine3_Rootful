@@ -23,6 +23,8 @@ size_t trustcache_file_size(trustcache_file_v1 *tc);
 // Converts a trust cache file to the version 2 format with every entry assigned constraint
 // category 0 ("no constraints"), which turns LaunchConstraints off for all of its cdhashes.
 // The file passed in is reallocated (the old buffer is freed) and replaces *tc on success.
+// NOTE: Do not feed the result to trustcache_file_upload(), the trust cache list this jailbreak
+// patches only accepts version 1 modules (struct trust_cache_module1).
 int trustcache_file_disable_launch_constraints(trustcache_file_v1 **tc);
 
 int jb_trustcache_add_entries(struct trustcache_entry_v1 *entries, uint32_t entryCount);
@@ -33,8 +35,9 @@ void jb_trustcache_clear(void);
 
 void jb_trustcache_debug_print(FILE *f);
 
-// Uploads a trust cache file, upgrading it to the version 2 format with LaunchConstraints
-// disabled (constraint category 0) first whenever the running kernel supports that format
+// Uploads a trust cache module into the kernel's trust cache list in the format it is given in.
+// It must be a version 1 module (struct trust_cache_module1), which is the module format the
+// kernel defines for that list; a version 2 module is rejected (and panics AMFI) there.
 int trustcache_file_upload(trustcache_file_v1 *tc);
 int trustcache_file_upload_with_uuid(trustcache_file_v1 *tc, uuid_t uuid);
 int trustcache_file_build_from_cdhashes(cdhash_t *CDHashes, uint32_t CDHashCount, trustcache_file_v1 **tcOut);

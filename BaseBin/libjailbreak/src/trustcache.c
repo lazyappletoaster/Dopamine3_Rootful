@@ -40,7 +40,11 @@ bool trustcache_v2_supported(void)
 
 static uint32_t _jb_trustcache_version(void)
 {
-	return trustcache_v2_supported() ? TC_FILE_VERSION_V2 : TC_FILE_VERSION_V1;
+	// Our own trust cache module sits in the same legacy list as the modules uploaded by
+	// trustcache_file_upload, so it has to use the version 1 entry format the kernel defines for
+	// that list. Writing version 2 entries here made AMFI skip them, so nothing added with
+	// jb_trustcache_add_cdhashes was ever trusted.
+	return TC_FILE_VERSION_V1;
 }
 
 static void _trustcache_file_init(trustcache_file_v1 *file, uint32_t version)
@@ -261,8 +265,8 @@ int jb_trustcache_add_entries(struct trustcache_entry_v1 *entries, uint32_t entr
 		kreadbuf(freeJbTcKaddr, jbTc, JB_TRUSTCACHE_SIZE);
 		uint8_t *jbTcEntries = (uint8_t *)jbTc + offsetof(jb_trustcache, file) + offsetof(trustcache_file_v1, entries);
 		for (uint32_t i = 0; i < entryCountToInsert; i++) {
-			// Entries are written in the format of the running kernel, with the constraint category
-			// set to "no constraints" so AMFI does not enforce any LaunchConstraints on them
+			// Entries are written in this module's entry format (version 1 for the jailbreak list),
+			// with the constraint category set to "no constraints" in formats that carry one
 			trustcache_entry_v2 entry = { 0 };
 			memcpy(entry.hash, entries[i].hash, sizeof(cdhash_t));
 			entry.hash_type = entries[i].hash_type;
@@ -413,24 +417,17 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 {
 	if (!tc || !_trustcache_file_version_is_supported(tc->version)) return -1;
 
-	// Everything we upload should have LaunchConstraints turned off, so whenever the running kernel
-	// understands the version 2 format we upgrade the file and assign every entry category 0.
-	// Older kernels only know version 1, on those the file is uploaded unchanged (and a version 2
-	// file is rejected rather than handed to a kernel that cannot parse it).
-	trustcache_file_v1 *noConstraintsTc = NULL;
-	if (trustcache_v2_supported()) {
-		noConstraintsTc = _trustcache_file_copy_without_constraints(tc);
-	}
-	trustcache_file_v1 *tcToUpload = noConstraintsTc ? noConstraintsTc : tc;
-
-	if (tcToUpload->version == TC_FILE_VERSION_V2 && !trustcache_v2_supported()) {
-		free(noConstraintsTc);
+	// The module is uploaded in the format it was given to us. Jailbreak trust caches have to be
+	// version 1 (struct trust_cache_module1): that is the only module format the kernel defines for
+	// the trust cache list we patch, and a version 2 module in that list makes AMFI reject (and
+	// panic on) every binary it is supposed to trust. Version 2 modules are only accepted when the
+	// kernel really supports them, so we never hand one to a kernel that cannot parse it.
+	if (tc->version == TC_FILE_VERSION_V2 && !trustcache_v2_supported()) {
 		return -1;
 	}
 
-	uint64_t tcSize = ksizeof(trustcache) + trustcache_file_size(tcToUpload);
+	uint64_t tcSize = ksizeof(trustcache) + trustcache_file_size(tc);
 	if (tcSize > 0x4000) {
-		free(noConstraintsTc);
 		return -1;
 	}
 
@@ -440,7 +437,7 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 		uint64_t tcFileKaddr = kread64(tcKaddr + koffsetof(trustcache, fileptr));
 		uuid_t tcFileUUID;
 		kreadbuf(tcFileKaddr + offsetof(trustcache_file_v1, uuid), tcFileUUID, sizeof(tcFileUUID));
-		if (memcmp(tcFileUUID, tcToUpload->uuid, sizeof(tcFileUUID)) == 0) {
+		if (memcmp(tcFileUUID, tc->uuid, sizeof(tcFileUUID)) == 0) {
 			existingTcKaddr = tcKaddr;
 			*stop = true;
 		}
@@ -450,7 +447,6 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 	if (existingTcKaddr != 0) {
 		if (_is_jb_trustcache(existingTcKaddr)) {
 			// There is something terribly wrong, abort
-			free(noConstraintsTc);
 			return -1;
 		}
 
@@ -460,8 +456,7 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 		uint64_t prevTcSize = ksizeof(trustcache) + sizeof(trustcache_file_v1) + (prevTcLength * trustcache_file_entry_size(prevTcVersion));
 		if (prevTcSize == tcSize) {
 			// If size is the same this is simple, just replace the file data
-			kwritebuf(prevTcFile, tcToUpload, tcSize - ksizeof(trustcache));
-			free(noConstraintsTc);
+			kwritebuf(prevTcFile, tc, tcSize - ksizeof(trustcache));
 			return 0;
 		}
 		else {
@@ -470,7 +465,6 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 			// So we do the next best thing, we remove it from the linked list and wait a bit before freeing it, hoping that any
 			// outstanding reads on the memory would be done by then
 			if (trustcache_list_remove(existingTcKaddr) != 0) {
-				free(noConstraintsTc);
 				return -1; // really unlikely error, if this triggers the world is probably upside down
 			}
 			usleep(10000); // hope for current accesses to finish if there are any (new accesses won't come as we removed the list entry)
@@ -481,7 +475,6 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 
 	uint64_t tcKaddr = 0;
 	if (kalloc(&tcKaddr, tcSize) != 0) {
-		free(noConstraintsTc);
 		return -1;
 	}
 
@@ -491,7 +484,7 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 	kwritebuf(tcKaddr, nullBuf, sizeof(nullBuf));
 
 	uint64_t tcFileKaddr = tcKaddr + ksizeof(trustcache);
-	kwritebuf(tcFileKaddr, tcToUpload, tcSize - ksizeof(trustcache));
+	kwritebuf(tcFileKaddr, tc, tcSize - ksizeof(trustcache));
 
 	kwrite64(tcKaddr + koffsetof(trustcache, fileptr), tcFileKaddr);
 	if (koffsetof(trustcache, size)) {
@@ -502,7 +495,6 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 	}
 
 	trustcache_list_insert(tcKaddr);
-	free(noConstraintsTc);
 	return 0;
 }
 
