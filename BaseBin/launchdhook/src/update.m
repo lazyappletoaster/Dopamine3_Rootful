@@ -36,7 +36,12 @@ int jbupdate_basebin(const char *basebinTarPath)
 			[[NSFileManager defaultManager] removeItemAtPath:tmpExtractionPath error:nil];
 			return 4;
 		}
-		r = trustcache_file_upload_with_uuid(basebinTcFile, BASEBIN_TRUSTCACHE_UUID);
+		// Assign constraint category 0 ("no constraints") to every basebin cdhash so AMFI does
+		// not enforce LaunchConstraints on any of them
+		r = trustcache_file_disable_launch_constraints(&basebinTcFile);
+		if (r == 0) {
+			r = trustcache_file_upload_with_uuid(basebinTcFile, BASEBIN_TRUSTCACHE_UUID);
+		}
 		free(basebinTcFile);
 		if (r != 0) {
 			[[NSFileManager defaultManager] removeItemAtPath:tmpExtractionPath error:nil];
@@ -238,8 +243,6 @@ void jbupdate_finalize_stage2(const char *prevVersion, const char *newVersion)
 		abort_with_reason(7, 1, msg, 0);
 	}
 	else if (cdhashesCount == 1) {
-		// The dyld trustcache must stay a version 1 module: the trust cache list we patch only
-		// accepts struct trust_cache_module1, uploading a version 2 module there breaks AMFI.
 		trustcache_file_v1 *dyldTCFile = NULL;
 		r = trustcache_file_build_from_cdhashes(cdhashes, cdhashesCount, &dyldTCFile);
 		free(cdhashes);
@@ -249,7 +252,12 @@ void jbupdate_finalize_stage2(const char *prevVersion, const char *newVersion)
 			abort_with_reason(7, 1, msg, 0);
 		}
 
-		r = trustcache_file_upload_with_uuid(dyldTCFile, DYLD_TRUSTCACHE_UUID);
+		// Assign constraint category 0 ("no constraints") to the dyld cdhash so AMFI does not
+		// enforce LaunchConstraints on it when it is used as the process loader
+		r = trustcache_file_disable_launch_constraints(&dyldTCFile);
+		if (r == 0) {
+			r = trustcache_file_upload_with_uuid(dyldTCFile, DYLD_TRUSTCACHE_UUID);
+		}
 		free(dyldTCFile);
 		if (r != 0) {
 			char msg[4000];

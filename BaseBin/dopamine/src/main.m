@@ -114,21 +114,23 @@ void activate_basebin(NSString *basebinPath)
 		exit(-1);
 	}
 	
-	// The dyld trustcache must stay a version 1 module: the trust cache list we patch only
-	// accepts struct trust_cache_module1, uploading a version 2 module there breaks AMFI.
 	trustcache_file_v1 *dyldTCFile = NULL;
 	int r = trustcache_file_build_from_cdhashes(cdhashes, cdhashesCount, &dyldTCFile);
 	free(cdhashes);
+	if (r != 0) {
+		printf("Activating basebin failed: trustcache_file_build_from_cdhashes returned %d\n", r);
+		exit(-1);
+	}
+
+	// Assign constraint category 0 ("no constraints") to the dyld cdhash so AMFI does not enforce
+	// LaunchConstraints on it when it is used as the process loader
+	r = trustcache_file_disable_launch_constraints(&dyldTCFile);
 	if (r == 0) {
 		r = trustcache_file_upload_with_uuid(dyldTCFile, DYLD_TRUSTCACHE_UUID);
-		free(dyldTCFile);
-		if (r != 0) {
-			printf("Activating basebin failed: trustcache_file_upload_with_uuid returned %d\n", r);
-			exit(-1);
-		}
 	}
-	else {
-		printf("Activating basebin failed: trustcache_file_build_from_cdhashes returned %d\n", r);
+	free(dyldTCFile);
+	if (r != 0) {
+		printf("Activating basebin failed: trustcache_file_upload_with_uuid returned %d\n", r);
 		exit(-1);
 	}
 

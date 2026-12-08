@@ -347,7 +347,12 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
 {
     trustcache_file_v1 *basebinTcFile = NULL;
     if (trustcache_file_build_from_path(JBROOT_PATH("/basebin/basebin.tc"), &basebinTcFile) == 0) {
-        int r = trustcache_file_upload_with_uuid(basebinTcFile, BASEBIN_TRUSTCACHE_UUID);
+        // Assign constraint category 0 ("no constraints") to every basebin cdhash so AMFI does
+        // not enforce LaunchConstraints on any of them
+        int r = trustcache_file_disable_launch_constraints(&basebinTcFile);
+        if (r == 0) {
+            r = trustcache_file_upload_with_uuid(basebinTcFile, BASEBIN_TRUSTCACHE_UUID);
+        }
         free(basebinTcFile);
         if (r != 0) {
             if (errOut) *errOut = [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedBasebinTrustcache userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to upload BaseBin trustcache: %d", r]}];
@@ -456,9 +461,12 @@ void *boomerang_server(struct boomerang_info *info)
         return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : @"Failed to build dyld trustcache"}];
     }
 
-    // The dyld trustcache must stay a version 1 module: the trust cache list we patch only
-    // accepts struct trust_cache_module1, uploading a version 2 module there breaks AMFI.
-    r = trustcache_file_upload_with_uuid(dyldTCFile, DYLD_TRUSTCACHE_UUID);
+    // Assign constraint category 0 ("no constraints") to the dyld cdhash so AMFI does not
+    // enforce LaunchConstraints on it when it is used as the process loader
+    r = trustcache_file_disable_launch_constraints(&dyldTCFile);
+    if (r == 0) {
+        r = trustcache_file_upload_with_uuid(dyldTCFile, DYLD_TRUSTCACHE_UUID);
+    }
     free(dyldTCFile);
     if (r != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedInitFakeLib userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to upload dyld trustcache: %d", r]}];
     

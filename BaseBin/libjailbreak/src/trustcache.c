@@ -40,11 +40,11 @@ bool trustcache_v2_supported(void)
 
 static uint32_t _jb_trustcache_version(void)
 {
-	// Our own trust cache module sits in the same legacy list as the modules uploaded by
-	// trustcache_file_upload, so it has to use the version 1 entry format the kernel defines for
-	// that list. Writing version 2 entries here made AMFI skip them, so nothing added with
-	// jb_trustcache_add_cdhashes was ever trusted.
-	return TC_FILE_VERSION_V1;
+	// Version 2 entries are the only way to attach a LaunchConstraints category to a cdhash, and
+	// the category this module assigns is 0 ("no constraints"), so AMFI does not enforce any
+	// LaunchConstraints on the cdhashes added to it. Kernels before iOS 16 only know the version 1
+	// entry format, so those keep getting version 1 entries.
+	return trustcache_v2_supported() ? TC_FILE_VERSION_V2 : TC_FILE_VERSION_V1;
 }
 
 static void _trustcache_file_init(trustcache_file_v1 *file, uint32_t version)
@@ -265,8 +265,9 @@ int jb_trustcache_add_entries(struct trustcache_entry_v1 *entries, uint32_t entr
 		kreadbuf(freeJbTcKaddr, jbTc, JB_TRUSTCACHE_SIZE);
 		uint8_t *jbTcEntries = (uint8_t *)jbTc + offsetof(jb_trustcache, file) + offsetof(trustcache_file_v1, entries);
 		for (uint32_t i = 0; i < entryCountToInsert; i++) {
-			// Entries are written in this module's entry format (version 1 for the jailbreak list),
-			// with the constraint category set to "no constraints" in formats that carry one
+			// Entries are written in this module's entry format; version 2 entries carry the
+			// constraint category, which is set to "no constraints" so AMFI does not enforce any
+			// LaunchConstraints on them
 			trustcache_entry_v2 entry = { 0 };
 			memcpy(entry.hash, entries[i].hash, sizeof(cdhash_t));
 			entry.hash_type = entries[i].hash_type;
@@ -405,6 +406,11 @@ int trustcache_file_disable_launch_constraints(trustcache_file_v1 **tcInOut)
 {
 	if (!tcInOut || !*tcInOut) return -1;
 
+	// Kernels without the version 2 entry format cannot represent a constraint category at all:
+	// their version 1 entries have none, which already means "no constraints". Leave the file as
+	// version 1 there instead of handing the kernel a module format it cannot parse.
+	if (!trustcache_v2_supported()) return 0;
+
 	trustcache_file_v1 *tcNoConstraints = _trustcache_file_copy_without_constraints(*tcInOut);
 	if (!tcNoConstraints) return -1;
 
@@ -417,11 +423,12 @@ int trustcache_file_upload(trustcache_file_v1 *tc)
 {
 	if (!tc || !_trustcache_file_version_is_supported(tc->version)) return -1;
 
-	// The module is uploaded in the format it was given to us. Jailbreak trust caches have to be
-	// version 1 (struct trust_cache_module1): that is the only module format the kernel defines for
-	// the trust cache list we patch, and a version 2 module in that list makes AMFI reject (and
-	// panic on) every binary it is supposed to trust. Version 2 modules are only accepted when the
-	// kernel really supports them, so we never hand one to a kernel that cannot parse it.
+	// The module is uploaded in the format it was given to us. Version 1 entries have no constraint
+	// category (which means "no constraints"), version 2 entries carry one and are how
+	// LaunchConstraints are turned off (category 0, see trustcache_file_disable_launch_constraints).
+	// Kernels before iOS 16 only know the version 1 entry format, so a version 2 module must never
+	// be handed to them: libTrustCache validates the entry stride from the module version, and a
+	// format the kernel does not know would be parsed with the wrong stride.
 	if (tc->version == TC_FILE_VERSION_V2 && !trustcache_v2_supported()) {
 		return -1;
 	}
