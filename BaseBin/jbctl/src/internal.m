@@ -182,10 +182,10 @@ int jbctl_handle_internal(const char *command, int argc, char* argv[])
 	}
 	else if (!strcmp(command, "install_pkg")) {
 		if (argc > 1) {
-			extern char **environ;
-			const char *dpkg = JBROOT_PATH("/usr/bin/dpkg");
-			// int r = execve(dpkg, (char *const *)(const char *[]){dpkg, "-i", argv[1], NULL}, environ);
-			return 0;
+			// Rootful layout: dpkg lives on the /usr overlay volume, not in JBROOT_PATH
+			const char *dpkg = "/usr/bin/dpkg";
+			if (access(dpkg, X_OK) != 0) return -1;
+			return exec_cmd_trusted(dpkg, "-i", argv[1], NULL);
 		}
 		return -1;
 	}

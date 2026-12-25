@@ -26,11 +26,13 @@ typedef NS_ENUM(NSInteger, BootstrapErrorCode) {
     NSURLSession *_urlSession;
     NSURLSessionDownloadTask *_bootstrapDownloadTask;
     void (^_downloadCompletionBlock)(NSURL * _Nullable location, NSError * _Nullable error);
+    NSMutableArray<NSArray<NSString *> *> *_createdOverlays;
 }
 
 - (void)prepareBootstrapWithCompletion:(void (^)(NSError *))completion;
 - (NSError *)prepareRootfulOverlayMounts;
 - (NSError *)prepareRootfulBootstrap;
+- (NSError *)rollbackRootfulBootstrap;
 - (NSError *)updateVarJbSymlink;
 - (NSError *)ensurePrivatePrebootIsWritable;
 - (NSError *)installPackageManagers;

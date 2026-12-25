@@ -587,6 +587,25 @@ void *boomerang_server(struct boomerang_info *info)
     return nil;
 }
 
+- (void)rollbackRootfulBootstrapAfterFailure
+{
+    [[DOUIManager sharedInstance] sendLog:@"Rolling Back Rootful Bootstrap" debug:NO];
+
+    // Undo the bind mounts before the overlay volumes are removed
+    [[DOEnvironmentManager sharedManager] setPrivatePrebootProtected:NO];
+    [[DOEnvironmentManager sharedManager] setFakelibMounted:NO];
+
+    NSError *rollbackError = [[DOEnvironmentManager sharedManager] rollbackRootfulBootstrap];
+    if (rollbackError) {
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Rollback failed with error: %@", rollbackError] debug:NO];
+    }
+    else {
+        [[DOUIManager sharedInstance] sendLog:@"Rootful bootstrap rolled back. The jailbreak stopped before the userspace reboot." debug:NO];
+    }
+
+    [self cleanUpPostExploitation];
+}
+
 - (void)runWithError:(NSError **)errOut didRemoveJailbreak:(BOOL*)didRemove showLogs:(BOOL *)showLogs
 {
     BOOL removeJailbreakEnabled = [[DOPreferenceManager sharedManager] boolPreferenceValueForKey:@"removeJailbreakEnabled" fallback:NO];
@@ -648,7 +667,10 @@ void *boomerang_server(struct boomerang_info *info)
     }
     
     *errOut = [[DOEnvironmentManager sharedManager] prepareBootstrap];
-    if (*errOut) return;
+    if (*errOut) {
+        [self cleanUpPostExploitation];
+        return;
+    }
     setenv("PATH", "/sbin:/bin:/usr/sbin:/usr/bin:/var/jb/sbin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/usr/bin", 1);
     setenv("TERM", "xterm-256color", 1);
 
@@ -693,7 +715,7 @@ void *boomerang_server(struct boomerang_info *info)
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Preparing Rootful Bootstrap") debug:NO];
     *errOut = [[DOEnvironmentManager sharedManager] prepareRootfulBootstrap];
     if (*errOut) {
-        [self cleanUpPostExploitation];
+        [self rollbackRootfulBootstrapAfterFailure];
         return;
     }
     
@@ -703,14 +725,14 @@ void *boomerang_server(struct boomerang_info *info)
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Initializing Protection") debug:NO];
     *errOut = [self applyProtection];
     if (*errOut) {
-        [self cleanUpPostExploitation];
+        [self rollbackRootfulBootstrapAfterFailure];
         return;
     }
     
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Applying Bind Mount") debug:NO];
     *errOut = [self createFakeLib];
     if (*errOut) {
-        [self cleanUpPostExploitation];
+        [self rollbackRootfulBootstrapAfterFailure];
         return;
     }
     
@@ -719,7 +741,7 @@ void *boomerang_server(struct boomerang_info *info)
     
     *errOut = [self finalizeBootstrapIfNeeded];
     if (*errOut) {
-        [self cleanUpPostExploitation];
+        [self rollbackRootfulBootstrapAfterFailure];
         return;
     }
     

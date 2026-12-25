@@ -70,8 +70,8 @@ Notes:
   boots from the unmodified system volume.
 - Each volume contains a `.Dopamine_Rootful` directory that marks it as valid. Do not delete it,
   `bootstrapfs` treats a volume without it as corrupted and recreates the volume.
-- The bootstrap is installed once (marked by `/.installed_dopamine` in the jailbreak root), later
-  jailbreaks only remount the existing volumes.
+- The bootstrap is installed once (marked by `/Library/.installed_dopamine` on the `Library`
+  overlay volume), later jailbreaks only remount the existing volumes.
 - If mounting or installing fails, Dopamine aborts with a `bootstrapfs` error instead of leaving
   a half-written bootstrap behind; fix the reported mount failure and jailbreak again.
 

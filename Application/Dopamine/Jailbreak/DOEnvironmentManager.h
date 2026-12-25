@@ -75,6 +75,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (NSError *)prepareBootstrap;
 - (NSError *)prepareRootfulBootstrap;
+- (NSError *)rollbackRootfulBootstrap;
 - (NSError *)finalizeBootstrap;
 - (NSError *)deleteBootstrap;
 - (NSError *)reinstallPackageManagers;

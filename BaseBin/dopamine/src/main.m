@@ -242,10 +242,16 @@ void apply_preboot_protection(void)
 	printf("OK\n");
 }
 
+// Rootful layout: /var/jb points to / and bootstrap files live on the overlay volumes,
+// not in the preboot basebin root that JBROOT_PATH points to.
+#define ROOTFUL_DPKG_PATH "/usr/bin/dpkg"
+#define ROOTFUL_SHELL_PATH "/bin/sh"
+#define ROOTFUL_PREP_BOOTSTRAP_PATH "/usr/libexec/prep_bootstrap.sh"
+
 int install_package(NSString *packagePath)
 {
-	return 0;
-	return exec_cmd_trusted(JBROOT_PATH("/usr/bin/dpkg"), "-i", packagePath.UTF8String, NULL);
+	if (access(ROOTFUL_DPKG_PATH, X_OK) != 0) return -1;
+	return exec_cmd_trusted(ROOTFUL_DPKG_PATH, "-i", packagePath.UTF8String, NULL);
 }
 
 void load_var_jb_daemons(void)
@@ -292,14 +298,19 @@ void finalize_bootstrap_if_needed(bool *finalized)
 	setenv("TERM", "xterm-256color", 1);
 	setenv("SHELL", "/bin/sh", 1);
 
-	if ([[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/prep_bootstrap.sh")]) {
+	if ([[NSFileManager defaultManager] fileExistsAtPath:@"/usr/libexec/prep_bootstrap.sh"]) {
 		printf("Running prep_bootstrap script...\n");
-		int r = exec_cmd_trusted(JBROOT_PATH("/bin/sh"), JBROOT_PATH("/prep_bootstrap.sh"), NULL);
+		if (access(ROOTFUL_SHELL_PATH, X_OK) != 0) {
+			printf("prep_bootstrap failed: %s is missing\n", ROOTFUL_SHELL_PATH);
+			exit(-1);
+		}
+		int r = exec_cmd_trusted(ROOTFUL_SHELL_PATH, ROOTFUL_PREP_BOOTSTRAP_PATH, NULL);
 		if (r != 0) {
 			printf("prep_bootstrap failed: %d\n", r);
 			exit(-1);
 		}
 		else {
+			[[NSFileManager defaultManager] removeItemAtPath:@"/usr/libexec/prep_bootstrap.sh" error:nil];
 			if (finalized) *finalized = true;
 		}
 	}

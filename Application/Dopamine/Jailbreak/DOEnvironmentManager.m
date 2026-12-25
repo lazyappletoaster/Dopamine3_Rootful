@@ -660,7 +660,7 @@ extern char **environ;
                 [[NSFileManager defaultManager] removeItemAtPath:@"/var/jb" error:nil];
             }
             else {
-                [[NSFileManager defaultManager] createSymbolicLinkAtPath:@"/var/jb" withDestinationPath:JBROOT_PATH(@"/") error:nil];
+                [[NSFileManager defaultManager] createSymbolicLinkAtPath:@"/var/jb" withDestinationPath:@"/" error:nil];
                 if ([self isJailbroken]) {
                     jbclient_platform_set_systemwide_domain_enabled(true);
                     [self setFakelibMounted:YES];
@@ -836,6 +836,17 @@ extern char **environ;
     [self runAsRoot:^{
         [self runUnsandboxed:^{
             errOut = [self->_bootstrapper prepareRootfulBootstrap];
+        }];
+    }];
+    return errOut;
+}
+
+- (NSError *)rollbackRootfulBootstrap
+{
+    __block NSError *errOut;
+    [self runAsRoot:^{
+        [self runUnsandboxed:^{
+            errOut = [self->_bootstrapper rollbackRootfulBootstrap];
         }];
     }];
     return errOut;

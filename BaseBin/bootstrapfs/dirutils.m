@@ -154,24 +154,32 @@ kern_return_t copy_dir_recursive(const char *src, const char *dst) {
             return -1;
         }
         
-        if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+        if (S_ISLNK(st.st_mode)) {
+            // Keep the original target text. The volume is mounted over the same path later,
+            // so relative and absolute symlinks resolve the same way as on the system volume.
+            // Resolving the target here breaks dangling symlinks and can make symlink() fail.
+            char link_target[PATH_MAX];
+            ssize_t len = readlink(src_path, link_target, sizeof(link_target) - 1);
+            if (len < 0) {
+                fprintf(stderr, "Failed to read symlink '%s': %s\n", src_path, strerror(errno));
+                closedir(dir);
+                return -1;
+            }
+            link_target[len] = '\0';
+
+            unlink(dst_path);
+
+            if (symlink(link_target, dst_path) != 0) {
+                fprintf(stderr, "Failed to create symlink '%s' -> '%s': %s\n", dst_path, link_target, strerror(errno));
+                closedir(dir);
+                return -1;
+            }
+        }
+        else if (S_ISDIR(st.st_mode)) {
             ret = copy_dir_recursive(src_path, dst_path);
             if (ret != 0) {
                 closedir(dir);
                 return ret;
-            }
-        }
-        if (S_ISLNK(st.st_mode)) {
-            // Handle absolute symbolic links
-            // To handle relative - convert to absolute, then fallback
-
-            char* real_path = toRealpath(src_path);
-            debug("[+] realpath: %s\n", real_path);
-            
-            unlink(dst_path);
-
-            if (symlink(real_path, dst_path) != 0) {
-                fprintf(stderr,"Failed to create symlink\n");
             }
         }
         else {

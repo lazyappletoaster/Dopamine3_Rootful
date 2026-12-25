@@ -44,6 +44,18 @@ struct hfs_mount_args {
 
 NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
 
+// Rootful file paths
+//
+// In this rootful layout /var/jb is a symlink to / and JBROOT_PATH points into
+// /private/preboot/<boot>/dopamine-<random>/procursus, where basebin lives. The bootstrap
+// itself lives on the bootstrapfs overlay volumes mounted over /usr, /Library, /private/etc,
+// /sbin and /bin, so bootstrap files must be accessed with their real root paths and never
+// through JBROOT_PATH.
+static NSString *const kRootfulDpkgPath = @"/usr/bin/dpkg";
+static NSString *const kRootfulShellPath = @"/bin/sh";
+static NSString *const kRootfulPrepBootstrapPath = @"/usr/libexec/prep_bootstrap.sh";
+static NSString *const kRootfulInstalledMarkerPath = @"/Library/.installed_dopamine";
+
 // Rootful bootstrap setup
 //
 // The bootstrap content must never be written to the system volume (/) itself, as that would
@@ -69,12 +81,19 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
     return specs;
 }
 
+@interface DOBootstrapper ()
+- (BOOL)deleteOverlayVolumeAtPath:(NSString *)mountPath volumeName:(NSString *)volumeName;
+- (NSError *)copyMissingItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath;
+- (NSError *)copyMissingPrivateVarBootstrapFromPath:(NSString *)varSrcPath;
+@end
+
 @implementation DOBootstrapper
 
 - (instancetype)init
 {
     self = [super init];
     if (self) {
+        _createdOverlays = [NSMutableArray array];
         /*NSURLSessionConfiguration *config = [NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:@"com.opa334.bootstrapper.background-session"];
         _urlSession = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];*/
     }
@@ -218,8 +237,9 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
 - (NSString *)bootstrapVersion
 {
     uint64_t cfver = (((uint64_t)kCFCoreFoundationVersionNumber / 100) * 100);
+    // 2000 is the newest available rootful bootstrap; use it for iOS 17 and newer, including iOS 26
     if (cfver >= 2000) {
-        return @"1900";
+        return @"2000";
     }
     return [NSString stringWithFormat:@"%llu", cfver];
 }
@@ -277,6 +297,49 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
         if (r != 0 || ![self isRootfulOverlayMountedAtPath:mountPath]) {
             return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedRootfulBootstrap userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"bootstrapfs failed to mount the %@ volume over %@ (returned %d)", volumeName, mountPath, r]}];
         }
+
+        // Remember what this run created so that a later failure can roll it back
+        [_createdOverlays addObject:spec];
+    }
+
+    return nil;
+}
+
+- (BOOL)deleteOverlayVolumeAtPath:(NSString *)mountPath volumeName:(NSString *)volumeName
+{
+    NSString *bootstrapfsPath = JBROOT_PATH(@"/basebin/bootstrapfs");
+    if (![[NSFileManager defaultManager] fileExistsAtPath:bootstrapfsPath]) return NO;
+
+    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Removing %@ Volume", volumeName] debug:YES];
+
+    // bootstrapfs delete <path> <volName>
+    int r = exec_cmd(bootstrapfsPath.fileSystemRepresentation, "delete", mountPath.fileSystemRepresentation, volumeName.fileSystemRepresentation, NULL);
+    if (r != 0) {
+        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Failed to remove the %@ volume (returned %d)", volumeName, r] debug:NO];
+        return NO;
+    }
+    return YES;
+}
+
+- (NSError *)rollbackRootfulBootstrap
+{
+    NSError *error = [self ensurePrivatePrebootIsWritable];
+    if (error) return error;
+
+    // Remove only the overlay volumes that this run created
+    for (NSArray *spec in _createdOverlays) {
+        [self deleteOverlayVolumeAtPath:(NSString *)spec[0] volumeName:(NSString *)spec[1]];
+    }
+    [_createdOverlays removeAllObjects];
+
+    // Remove /var/jb and the partial bootstrap root when no installed bootstrap exists
+    if (![[NSFileManager defaultManager] fileExistsAtPath:kRootfulInstalledMarkerPath]) {
+        [[NSFileManager defaultManager] removeItemAtPath:@"/var/jb" error:nil];
+        char *rootPath = gSystemInfo.jailbreakInfo.rootPath;
+        if (rootPath) {
+            NSString *path = [[NSString stringWithUTF8String:rootPath] stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        }
     }
 
     return nil;
@@ -313,6 +376,71 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
     return nil;
 }
 
+- (NSError *)copyMissingItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *error = nil;
+
+    // attributesOfItemAtPath does not follow a final symlink, so a symlink is never treated
+    // as a directory or file here.
+    NSDictionary<NSFileAttributeKey, id> *srcAttributes = [fm attributesOfItemAtPath:srcPath error:nil];
+    if (!srcAttributes) return nil;
+    NSString *srcType = srcAttributes[NSFileType];
+
+    NSDictionary<NSFileAttributeKey, id> *dstAttributes = [fm attributesOfItemAtPath:dstPath error:nil];
+    if ([srcType isEqualToString:NSFileTypeDirectory]) {
+        if (!dstAttributes) {
+            NSDictionary<NSFileAttributeKey, id> *dirAttributes = @{
+                NSFilePosixPermissions : @0755,
+                NSFileOwnerAccountID : @0,
+                NSFileGroupOwnerAccountID : @0,
+            };
+            if (![fm createDirectoryAtPath:dstPath withIntermediateDirectories:YES attributes:dirAttributes error:&error]) return error;
+        }
+        else if (![dstAttributes[NSFileType] isEqualToString:NSFileTypeDirectory]) {
+            // Never recurse into a symlink or file that already exists at the destination
+            return nil;
+        }
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:srcPath error:&error];
+        if (!items) return error;
+        for (NSString *item in items) {
+            error = [self copyMissingItemAtPath:[srcPath stringByAppendingPathComponent:item] toPath:[dstPath stringByAppendingPathComponent:item]];
+            if (error) return error;
+        }
+        return nil;
+    }
+
+    // Never replace anything that already exists on the data partition
+    if (dstAttributes) return nil;
+
+    if ([srcType isEqualToString:NSFileTypeSymbolicLink]) {
+        NSString *target = [fm destinationOfSymbolicLinkAtPath:srcPath error:&error];
+        if (!target) return error;
+        if (![fm createSymbolicLinkAtPath:dstPath withDestinationPath:target error:&error]) return error;
+        return nil;
+    }
+
+    // Only copy regular files; skip devices, sockets and anything else
+    if (![srcType isEqualToString:NSFileTypeRegular]) return nil;
+
+    if (![fm copyItemAtPath:srcPath toPath:dstPath error:&error]) return error;
+    return nil;
+}
+
+- (NSError *)copyMissingPrivateVarBootstrapFromPath:(NSString *)varSrcPath
+{
+    // /private/var is the live data partition. Only copy the bootstrap directories that
+    // dpkg and apt need. Never copy other entries (mobile, containers, keybags, ...) even
+    // if a future bootstrap archive contains them.
+    NSArray<NSString *> *allowedItems = @[ @"lib", @"cache", @"log" ];
+    for (NSString *item in allowedItems) {
+        NSError *error = [self copyMissingItemAtPath:[varSrcPath stringByAppendingPathComponent:item]
+                                              toPath:[@"/private/var" stringByAppendingPathComponent:item]];
+        if (error) return error;
+    }
+    return nil;
+}
+
 - (NSError *)installRootfulBootstrapAtPath:(NSString *)path
 {
     NSString *bootstrapTar = [@"/var/tmp" stringByAppendingPathComponent:@"bootstrap.tar"];
@@ -345,10 +473,38 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
         if (error) break;
     }
 
+    // /private/var is on the data partition. Copy the bootstrap state that is still missing
+    // (the /var/lib/dpkg symlink, apt lists and cache, logs) without touching existing files.
+    if (!error) {
+        NSString *varSrcPath = [stagingPath stringByAppendingPathComponent:@"private/var"];
+        if ([[NSFileManager defaultManager] attributesOfItemAtPath:varSrcPath error:nil]) {
+            error = [self copyMissingPrivateVarBootstrapFromPath:varSrcPath];
+        }
+    }
+
+    // The bootstrap script cannot live in / because / is read only, put it on the /usr overlay
+    // volume instead of the preboot basebin root that JBROOT_PATH points to.
+    if (!error) {
+        NSString *prepSrcPath = [stagingPath stringByAppendingPathComponent:@"prep_bootstrap.sh"];
+        if ([[NSFileManager defaultManager] attributesOfItemAtPath:prepSrcPath error:nil]) {
+            NSString *prepDstPath = kRootfulPrepBootstrapPath;
+            [[NSFileManager defaultManager] createDirectoryAtPath:[prepDstPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+            [[NSFileManager defaultManager] removeItemAtPath:prepDstPath error:nil];
+            if (![[NSFileManager defaultManager] copyItemAtPath:prepSrcPath toPath:prepDstPath error:&error]) {
+                error = [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedRootfulBootstrap userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install prep_bootstrap.sh: %@", error.localizedDescription]}];
+            }
+        }
+    }
+
     [[NSFileManager defaultManager] removeItemAtPath:stagingPath error:nil];
     if (error) return error;
 
-    [[NSData data] writeToFile:JBROOT_PATH(@"/.installed_dopamine") atomically:YES];
+    // Keep the installed marker on the /Library overlay volume. It is removed together with
+    // the overlay volumes when the jailbreak is removed.
+    [[NSFileManager defaultManager] createDirectoryAtPath:[kRootfulInstalledMarkerPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![[NSData data] writeToFile:kRootfulInstalledMarkerPath atomically:YES]) {
+        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedRootfulBootstrap userInfo:@{NSLocalizedDescriptionKey : @"Failed to write the .installed_dopamine marker"}];
+    }
     return nil;
 }
 
@@ -400,11 +556,14 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
     NSError *error = [self prepareRootfulOverlayMounts];
     if (error) return error;
 
-    if (![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/.installed_dopamine")]) {
+    if (![[NSFileManager defaultManager] fileExistsAtPath:kRootfulInstalledMarkerPath]) {
         [[DOUIManager sharedInstance] sendLog:@"Extracting Bootstrap" debug:NO];
 
-        NSString *bootstrapZstdPath = [NSString stringWithFormat:@"%@/bootstrap_%@.tar.zst", [NSBundle mainBundle].bundlePath, [self bootstrapVersion]];
-        error = [self installRootfulBootstrapAtPath:bootstrapZstdPath];
+        NSString *bundleBootstrapPath = [NSString stringWithFormat:@"%@/bootstrap_%@.tar.zst", [NSBundle mainBundle].bundlePath, [self bootstrapVersion]];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:bundleBootstrapPath]) {
+            return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedRootfulBootstrap userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"No rootful bootstrap for this iOS version: %@ is missing from the app bundle", bundleBootstrapPath.lastPathComponent]}];
+        }
+        error = [self installRootfulBootstrapAtPath:bundleBootstrapPath];
         if (error) return error;
     }
 
@@ -500,7 +659,7 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
     }
     
     NSString *basebinPath = JBROOT_PATH(@"/basebin");
-    NSString *installedPath = JBROOT_PATH(@"/.installed_dopamine");
+    NSString *installedPath = kRootfulInstalledMarkerPath;
     error = [self updateVarJbSymlink];
     if (error) {
         completion(error);
@@ -560,38 +719,9 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
             completion(error);
             return;
         }
-        
-        NSString *defaultSources = @"Types: deb\n"
-            @"URIs: https://repo.chariz.com/\n"
-            @"Suites: ./\n"
-            @"Components:\n"
-            @"\n"
-            @"Types: deb\n"
-            @"URIs: https://havoc.app/\n"
-            @"Suites: ./\n"
-            @"Components:\n"
-            @"\n"
-            @"Types: deb\n"
-            @"URIs: http://apt.thebigboss.org/repofiles/cydia/\n"
-            @"Suites: stable\n"
-            @"Components: main\n"
-            @"\n"
-            @"Types: deb\n"
-            @"URIs: https://ellekit.space/\n"
-            @"Suites: ./\n"
-            @"Components:\n";
-        [defaultSources writeToFile:JBROOT_PATH(@"/etc/apt/sources.list.d/default.sources") atomically:NO encoding:NSUTF8StringEncoding error:nil];
-        
-        NSString *mobilePreferencesPath = JBROOT_PATH(@"/var/mobile/Library/Preferences");
-        if (![[NSFileManager defaultManager] fileExistsAtPath:mobilePreferencesPath]) {
-            NSDictionary<NSFileAttributeKey, id> *attributes = @{
-                NSFilePosixPermissions : @0755,
-                NSFileOwnerAccountID : @501,
-                NSFileGroupOwnerAccountID : @501,
-            };
-            [[NSFileManager defaultManager] createDirectoryAtPath:mobilePreferencesPath withIntermediateDirectories:YES attributes:attributes error:nil];
-        }
-        
+
+        // APT sources on /etc and the /var/mobile preferences directory are created by
+        // applyRootfulBootstrapDefaults once the bootstrapfs overlay volumes are mounted.
         JBFixMobilePermissions();
 
         completion(nil);
@@ -640,27 +770,33 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
 
 - (int)installPackage:(NSString *)packagePath
 {
-    return 0;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:packagePath]) return -1;
     if (getuid() == 0) {
-        // return exec_cmd_trusted(JBROOT_PATH("/usr/bin/dpkg"), "-i", packagePath.fileSystemRepresentation, NULL);
-
+        // Rootful jailbreaks keep dpkg on the /usr overlay volume, not in JBROOT_PATH
+        if (access(kRootfulDpkgPath.fileSystemRepresentation, X_OK) != 0) return -1;
+        return exec_cmd_trusted(kRootfulDpkgPath.fileSystemRepresentation, "-i", packagePath.fileSystemRepresentation, NULL);
     }
     else {
         // idk why but waitpid sometimes fails and this returns -1, so we just ignore the return value
-        // exec_cmd(JBROOT_PATH("/basebin/jbctl"), "internal", "install_pkg", packagePath.fileSystemRepresentation, NULL);
+        exec_cmd(JBROOT_PATH("/basebin/jbctl"), "internal", "install_pkg", packagePath.fileSystemRepresentation, NULL);
         return 0;
     }
 }
 
 - (int)uninstallPackageWithIdentifier:(NSString *)identifier
 {
-    return 0;
-    // return exec_cmd_trusted(JBROOT_PATH("/usr/bin/dpkg"), "-r", identifier.UTF8String, NULL);
+    if (getuid() != 0) return -1;
+    if (access(kRootfulDpkgPath.fileSystemRepresentation, X_OK) != 0) return -1;
+    return exec_cmd_trusted(kRootfulDpkgPath.fileSystemRepresentation, "-r", identifier.UTF8String, NULL);
 }
 
 - (NSString *)installedVersionForPackageWithIdentifier:(NSString *)identifier
 {
-    NSString *dpkgStatus = [NSString stringWithContentsOfFile:JBROOT_PATH(@"/var/lib/dpkg/status") encoding:NSUTF8StringEncoding error:nil];
+    // /var/lib/dpkg is a symlink to /Library/dpkg on the Library overlay volume
+    NSString *dpkgStatus = [NSString stringWithContentsOfFile:@"/var/lib/dpkg/status" encoding:NSUTF8StringEncoding error:nil];
+    if (!dpkgStatus) {
+        dpkgStatus = [NSString stringWithContentsOfFile:@"/Library/dpkg/status" encoding:NSUTF8StringEncoding error:nil];
+    }
     NSString *packageStartLine = [NSString stringWithFormat:@"Package: %@", identifier];
     
     NSArray *packageInfos = [dpkgStatus componentsSeparatedByString:@"\n\n"];
@@ -706,15 +842,24 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
 - (NSError *)finalizeBootstrap
 {
     // Initial setup on first jailbreak
-    if ([[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/prep_bootstrap.sh")]) {
+    NSString *prepPath = kRootfulPrepBootstrapPath;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:prepPath]) {
         [[DOUIManager sharedInstance] sendLog:@"Finalizing Bootstrap" debug:NO];
-        int r = exec_cmd_trusted(JBROOT_PATH("/bin/sh"), JBROOT_PATH("/prep_bootstrap.sh"), NULL);
+        if (access(kRootfulShellPath.fileSystemRepresentation, X_OK) != 0) {
+            return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"The shell %@ is missing", kRootfulShellPath]}];
+        }
+        int r = exec_cmd_trusted(kRootfulShellPath.fileSystemRepresentation, prepPath.fileSystemRepresentation, NULL);
         if (r != 0) {
             return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"prep_bootstrap.sh returned %d\n", r]}];
         }
-        
+
+        // Install the package managers before removing the prep script. If this fails, the
+        // prep script stays and the next jailbreak retries the setup.
         NSError *error = [self installPackageManagers];
         if (error) return error;
+
+        // The script only deletes /prep_bootstrap.sh, remove our copy on the /usr overlay too
+        [[NSFileManager defaultManager] removeItemAtPath:prepPath error:nil];
     }
     
     BOOL shouldInstallLibroot = [self shouldInstallPackage:@"libroot-dopamine"];
@@ -775,11 +920,22 @@ static NSArray<NSArray<NSString *> *> *rootfulOverlaySpecs(void)
 {
     NSError *error = [self ensurePrivatePrebootIsWritable];
     if (error) return error;
+
+    // Remove the rootful overlay volumes created by bootstrapfs for this jailbreak
+    for (NSArray *spec in rootfulOverlaySpecs()) {
+        [self deleteOverlayVolumeAtPath:(NSString *)spec[0] volumeName:(NSString *)spec[1]];
+    }
+    [_createdOverlays removeAllObjects];
+
+    // Remove the jailbreak root and the /var/jb symlink
     NSString *path = [[NSString stringWithUTF8String:gSystemInfo.jailbreakInfo.rootPath] stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] removeItemAtPath:path error:&error];
-    if (error) return error;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        if (![[NSFileManager defaultManager] removeItemAtPath:path error:&error]) {
+            return error;
+        }
+    }
     [[NSFileManager defaultManager] removeItemAtPath:@"/var/jb" error:nil];
-    return error;
+    return nil;
 }
 
 - (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask didWriteData:(int64_t)bytesWritten totalBytesWritten:(int64_t)totalBytesWritten totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite

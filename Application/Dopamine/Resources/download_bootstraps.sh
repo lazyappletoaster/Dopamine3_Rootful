@@ -1,4 +1,16 @@
-set -e
+#!/bin/sh
+set -eu
 
-curl -L https://static.palera.in/bootstrap-1800.tar.zst --output bootstrap_1800.tar.zst
-curl -L https://static.palera.in/bootstrap-1800.tar.zst --output bootstrap_1900.tar.zst
+BASE_URL="https://static.palera.in"
+VERSIONS="1800 1900 2000"
+
+for ver in $VERSIONS; do
+    url="$BASE_URL/bootstrap-$ver.tar.zst"
+    out="bootstrap_${ver}.tar.zst"
+    tmp="${out}.part"
+    echo "Downloading $url"
+    curl -fL --retry 3 --output "$tmp" "$url"
+    mv "$tmp" "$out"
+done
+
+echo "All rootful bootstraps downloaded."
